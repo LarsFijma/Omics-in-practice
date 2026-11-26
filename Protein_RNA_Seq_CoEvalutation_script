@@ -1,1 +1,100 @@
+library(tidyverse)
+library(readxl)
+
+rna <- read_tsv('RNA_seq_file.tsv', show_col_types = FALSE)
+
+prot_raw <- read_tsv("Protein_seq_file.txt", comment = "#")
+
+prot <- prot_raw |>
+  transmute(
+    protein_group = Protein.Group,
+    protein_name = Protein.Names,
+    gene_symbol = str_trim(Genes),
+    protein_description = First.Protein.Description,
+    nodrug_1 = int_DMSO_1, 
+    nodrug_2 = int_DMSO_2, 
+    nodrug_3 = int_DMSO_3, 
+    drug_1 = int_DMSO_drug_1, 
+    drug_2 = int_DMSO_drug_2, 
+    drug_3 = int_DMSO_drug_3,
+    protein_sig_flag = `Student's T-test Significant Drug_DMSO`,
+    protein_neglog10p = parse_number(`-Log Student's T-test p-value Drug_DMSO`, locale = locale(decimal_mark = ",")),
+    protein_q = parse_number(`Student's T-test q-value Drug_DMSO`, locale = locale(decimal_mark = ",")),
+    protein_log2FC = parse_number(`Student's T-test Difference Drug_DMSO`, locale = locale(decimal_mark = ",")),
+    protein_t = parse_number(`Student's T-test Test statistic Drug_DMSO`, locale = locale(decimal_mark = ","))
+  ) |>
+  mutate(protein_p = 10^(-protein_neglog10p))
+
+summary(prot$protein_p)
+
+prot <- prot |>
+  mutate(
+    protein_log2FC = if_else(is.na(protein_p), NA_real_, protein_log2FC)
+  )
+
+prot <- prot |>
+  mutate(mean_nodrug = rowMeans(pick(nodrug_1:nodrug_3), na.rm = TRUE),
+         mean_drug = rowMeans(pick(drug_1:drug_3), na.rm = TRUE),
+         calculated_difference = mean_drug - mean_nodrug,
+         difference_error = calculated_difference - protein_log2FC)
+summary(prot$difference_error)
+stopifnot(
+  max(abs(prot$difference_error[!is.na(prot$protein_p)]), na.rm = TRUE) < 0.01
+)
+
+prot <- prot |>
+  mutate(is_ambiguous = str_detect(gene_symbol, '[;,]'),
+         is_blank_gene = is.na(gene_symbol) | gene_symbol == '')
+prot_one <- prot |>
+  filter(!is_ambiguous, !is_blank_gene) |>
+  add_count(gene_symbol, name = 'protein_rows_per_gene') |>
+  filter(protein_rows_per_gene == 1)
+
+rna2 <- rna |>
+  transmute(gene_id,
+            gene_symbol = str_trim(gene_id),
+            baseMean,
+            rna_log2FC = log2FoldChange,
+            rna_padj = padj)
+matched <- inner_join(rna2, prot_one, by = 'gene_symbol')
+
+alpha <- 0.05
+rna_lfc_cut <- 1
+protein_lfc_cut <- 0 # replace if the course prespecifies a cutoff
+matched <- matched |>
+  mutate(
+    rna_sig = !is.na(rna_padj) & rna_padj < alpha & abs(rna_log2FC) >= rna_lfc_cut,
+    protein_sig = !is.na(protein_q) & protein_q < alpha & abs(protein_log2FC) >= protein_lfc_cut,
+    same_direction = sign(rna_log2FC) == sign(protein_log2FC),
+    category = case_when(
+      rna_sig & protein_sig & same_direction ~ 'both, same direction',
+      rna_sig & protein_sig & !same_direction ~ 'both, opposite direction',
+      rna_sig & !protein_sig ~ 'RNA only',
+      !rna_sig & protein_sig ~ 'protein only',
+      TRUE ~ 'neither'))
+write_tsv(matched, 'rna_protein_matched.tsv')
+count(matched, category) |> write_tsv('category_counts.tsv')
+
+
+cor.test(matched$rna_log2FC, matched$protein_log2FC, method = 'spearman', exact = FALSE)
+cor.test(matched$rna_log2FC, matched$protein_log2FC, method = 'pearson')
+ggplot(matched, aes(rna_log2FC, protein_log2FC, colour = category)) +
+  geom_hline(yintercept = 0, colour = 'grey75') +
+  geom_vline(xintercept = 0, colour = 'grey75') +
+  geom_point(alpha = 0.75) +
+  labs(x = 'RNA log2 fold change: drug − nodrug',
+       y = 'Protein difference: drug − nodrug',
+       colour = 'Classification') +
+  theme_minimal(base_size = 12)
+ggsave('rna_protein_scatter.png', width = 7, height = 5.5, dpi = 300)
+
+
+rna_up <- rna2 |> filter(rna_padj < .05, rna_log2FC > 0) |> distinct(gene_symbol)
+rna_down <- rna2 |> filter(rna_padj < .05, rna_log2FC < 0) |> distinct(gene_symbol)
+prot_up <- prot_one |> filter(protein_q < .05, protein_log2FC > 0) |> distinct(gene_symbol)
+prot_down <- prot_one |> filter(protein_q < .05, protein_log2FC < 0) |> distinct(gene_symbol)
+write_lines(rna_up$gene_symbol, 'rna_up.txt')
+write_lines(rna_down$gene_symbol, 'rna_down.txt')
+write_lines(prot_up$gene_symbol, 'protein_up.txt')
+write_lines(prot_down$gene_symbol, 'protein_down.txt')
 
